@@ -201,6 +201,8 @@ pub fn isDir(io: Io, path: []const u8) !bool {
 
 /// Supports exact paths, suffixes, prefixes, and directory names.
 /// A bare directory name like `node_modules/` matches at any depth, while `src/gen/` or `/build/` only match from the top.
+/// A leading `/` on an exact path or prefix like `/build.log` or `/src/gen*` anchors it to the top as well.
+/// Suffix patterns such as `/*.log` are not anchored and match at any depth.
 pub fn matchesExcludePattern(
     relative_path: []const u8,
     patterns: std.ArrayList([]const u8),
@@ -213,10 +215,13 @@ pub fn matchesExcludePattern(
     return false;
 }
 
-fn matchesPattern(path: []const u8, pattern: []const u8) bool {
+fn matchesPattern(path: []const u8, raw_pattern: []const u8) bool {
+    const anchored = mem.startsWith(u8, raw_pattern, "/");
+    const pattern = if (anchored) raw_pattern[1..] else raw_pattern;
+    if (pattern.len == 0) return false;
+
     // Match whole directory components so ".git/" does not exclude ".gitignore".
     if (mem.endsWith(u8, pattern, "/")) {
-        const anchored = mem.startsWith(u8, pattern, "/");
         const dir_name = mem.trimStart(u8, pattern[0 .. pattern.len - 1], "/");
         if (dir_name.len == 0) return false;
         var components = Io.Dir.path.componentIterator(path);
@@ -425,6 +430,13 @@ test "exclude patterns match extensions and whole directory components" {
     try testing.expect(matchesExcludePattern("build/app", patterns));
     try testing.expect(matchesExcludePattern("build/sub/app", patterns));
     try testing.expect(!matchesExcludePattern("src/build/app", patterns));
+
+    try patterns.append(gpa, "/build.out");
+    try patterns.append(gpa, "/src/gen*");
+    try testing.expect(matchesExcludePattern("build.out", patterns));
+    try testing.expect(!matchesExcludePattern("sub/build.out", patterns));
+    try testing.expect(matchesExcludePattern("src/gen_a.zig", patterns));
+    try testing.expect(!matchesExcludePattern("other/src/gen_a.zig", patterns));
 }
 
 test "pathRelation tells the same place, descendants and other paths apart" {
