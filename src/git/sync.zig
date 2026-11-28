@@ -93,6 +93,7 @@ pub const Values = struct {
     cur: ?Current,
     /// Set only after decryption confirms whether both versions match.
     cur_eql_new: ?bool = null,
+    tracked: bool = false,
 
     pub fn newEqlOld(v: Values) bool {
         const o = v.old orelse return false;
@@ -111,6 +112,7 @@ pub const Decision = enum {
     none,
     write_plain,
     delete_plain,
+    keep_tracked,
     record,
     drop_baseline,
     encrypt,
@@ -134,6 +136,7 @@ pub fn decideDecrypt(v: Values, force: bool) Decision {
     if (v.old == null and v.cur == null) return .write_plain;
     if (v.old == null) return compareOr(v, .record, if (force) .write_plain else .conflict_no_baseline);
     if (v.new == null and v.cur == null) return .drop_baseline;
+    if (v.new == null and v.tracked) return .keep_tracked;
     if (v.new == null) return if (v.curEqlOld() or force) .delete_plain else .warn_removed;
     if (v.cur == null) return .write_plain;
     if (v.newEqlOld()) return .none;
@@ -1032,7 +1035,12 @@ fn analyze(ctx: *const Context, only: []const []const u8, report: *Report) ![]Pa
 
         var info: PathInfo = .{
             .plain = try gpa.dupe(u8, plain),
-            .values = .{ .old = ctx.state.get(plain), .new = null, .cur = null },
+            .values = .{
+                .old = ctx.state.get(plain),
+                .new = null,
+                .cur = null,
+                .tracked = git.containsString(ctx.tracked, plain),
+            },
         };
         errdefer freeInfo(gpa, &info);
 
@@ -1923,30 +1931,6 @@ pub fn decrypt(
         switch (info.decision) {
             .write_plain => _ = try applyWritePlain(ctx, info, report),
             .delete_plain => {
-                // A file that git tracks belongs to the repository now, so it is never deleted here.
-                if (git.containsString(ctx.tracked, info.plain)) {
-                    ctx.state.remove(gpa, info.plain);
-                    const still_covered = if (ctx.store_manifest) |m|
-                        m.covering(info.plain) != null
-                    else
-                        false;
-                    if (still_covered) {
-                        try report.add(
-                            gpa,
-                            .conflict,
-                            info.plain,
-                            "entry removed upstream, but file is tracked in git: make it public with turbocrypt git rm <path>, or keep it private with git rm --cached <path>",
-                        );
-                    } else {
-                        try report.add(
-                            gpa,
-                            .removed,
-                            info.plain,
-                            "published upstream, now tracked by git",
-                        );
-                    }
-                    continue;
-                }
                 deletePlain(ctx, info) catch |err| switch (err) {
                     Error.ChangedDuringSync => {
                         try report.add(
@@ -1961,6 +1945,29 @@ pub fn decrypt(
                 };
                 ctx.state.remove(gpa, info.plain);
                 try report.add(gpa, .deleted, info.plain, "entry removed upstream");
+            },
+            .keep_tracked => {
+                // A file that git tracks belongs to the repository now, so it is never deleted here.
+                ctx.state.remove(gpa, info.plain);
+                const still_covered = if (ctx.store_manifest) |m|
+                    m.covering(info.plain) != null
+                else
+                    false;
+                if (still_covered) {
+                    try report.add(
+                        gpa,
+                        .conflict,
+                        info.plain,
+                        "entry removed upstream, but file is tracked in git: make it public with turbocrypt git rm <path>, or keep it private with git rm --cached <path>",
+                    );
+                } else {
+                    try report.add(
+                        gpa,
+                        .removed,
+                        info.plain,
+                        "published upstream, now tracked by git",
+                    );
+                }
             },
             .record => {
                 try recordBaseline(ctx, info);
@@ -2137,6 +2144,10 @@ test "decrypt decisions take upstream changes unless the plain file changed too"
     try testing.expectEqual(.delete_plain, decideDecrypt(.{ .old = b1, .new = null, .cur = c_same }, false));
     try testing.expectEqual(.warn_removed, decideDecrypt(.{ .old = b1, .new = null, .cur = c_other }, false));
     try testing.expectEqual(.delete_plain, decideDecrypt(.{ .old = b1, .new = null, .cur = c_other }, true));
+    try testing.expectEqual(.keep_tracked, decideDecrypt(.{ .old = b1, .new = null, .cur = c_same, .tracked = true }, false));
+    try testing.expectEqual(.keep_tracked, decideDecrypt(.{ .old = b1, .new = null, .cur = c_same, .tracked = true }, true));
+    try testing.expectEqual(.keep_tracked, decideDecrypt(.{ .old = b1, .new = null, .cur = c_other, .tracked = true }, false));
+    try testing.expectEqual(.keep_tracked, decideDecrypt(.{ .old = b1, .new = null, .cur = c_other, .tracked = true }, true));
     try testing.expectEqual(.write_plain, decideDecrypt(.{ .old = b1, .new = n_same, .cur = null }, false));
     try testing.expectEqual(.write_plain, decideDecrypt(.{ .old = b1, .new = n_other, .cur = null }, false));
     try testing.expectEqual(.none, decideDecrypt(.{ .old = b1, .new = n_same, .cur = c_other }, false));

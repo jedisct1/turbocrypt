@@ -493,10 +493,12 @@ test "decrypt keeps a file that became tracked upstream and tells a publish from
     try testing.expectEqualStrings("now public", kept);
 
     // Dropping it from the manifest as well, like turbocrypt git rm does, is a normal publish.
+    // Edit the file before publishing so cur != old and decrypt cannot rely on the unchanged-file branch.
     try gitOk(gpa, io, &env, worktree, &.{ "reset", "--hard", "-q", "HEAD~1" });
     try sync.decrypt(&repo, keys, .{}, &report);
     try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text);
     try sync.encrypt(&repo, keys, .{}, &report);
+    try writeFile(gpa, io, worktree, "secret.md", "edited and public");
     try gitOk(gpa, io, &env, worktree, &.{ "rm", "-q", enc_path });
     try gitOk(gpa, io, &env, worktree, &.{ "add", "-f", "secret.md" });
     try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "publish secret" });
@@ -506,7 +508,18 @@ test "decrypt keeps a file that became tracked upstream and tells a publish from
     try sync.decrypt(&repo, keys, .{}, &publish_report);
     try testing.expectEqual(0, publish_report.count(.conflict));
     try testing.expectEqual(1, publish_report.count(.removed));
+    const removed_row = for (publish_report.rows.items) |row| {
+        if (row.kind == .removed) break row;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("published upstream, now tracked by git", removed_row.detail);
     const published = try readFile(gpa, io, worktree, "secret.md");
     defer gpa.free(published);
-    try testing.expectEqualStrings("now public", published);
+    try testing.expectEqualStrings("edited and public", published);
+
+    // The baseline was dropped, so a follow-up decrypt has nothing left to report.
+    var follow_up: sync.Report = .{};
+    defer follow_up.deinit(gpa);
+    try sync.decrypt(&repo, keys, .{}, &follow_up);
+    try testing.expectEqual(0, follow_up.count(.removed));
+    try testing.expectEqual(0, follow_up.count(.conflict));
 }
