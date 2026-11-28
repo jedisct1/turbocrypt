@@ -682,6 +682,8 @@ fn cmdRm(
     }
     var forget: std.ArrayList(sync.Entry) = .empty;
     defer forget.deinit(gpa);
+    var forget_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer forget_set.deinit(gpa);
 
     for (flags.positional) |raw_arg| {
         const arg = try repo.canonicalArg(raw_arg);
@@ -697,12 +699,12 @@ fn cmdRm(
         };
         if (manifest.remove(gpa, line)) {
             try removed_lines.append(gpa, try gpa.dupe(u8, line));
-            try collectUncovered(&forget, gpa, store_entries, entry, &manifest);
+            try collectUncovered(&forget, &forget_set, gpa, store_entries, entry, &manifest);
         } else if (manifest.covering(entry.path)) |cover| {
             std.debug.print("{s} stays private through {s}. Move it out of that directory, or remove the directory line.\n", .{ arg, cover });
         } else {
             const before = forget.items.len;
-            try collectUncovered(&forget, gpa, store_entries, entry, &manifest);
+            try collectUncovered(&forget, &forget_set, gpa, store_entries, entry, &manifest);
             if (forget.items.len == before) {
                 std.debug.print("{s} was not private\n", .{arg});
             }
@@ -724,7 +726,13 @@ fn cmdRm(
     for (removed_lines.items) |line| {
         if (Manifest.parseLine(line)) |entry| try removed_entries.append(gpa, entry);
     }
-    const drop_lines = try sync.excludeLinesToDrop(&repo, removed_entries.items, forget.items, &manifest);
+    const drop_lines = try sync.excludeLinesToDrop(
+        &repo,
+        removed_entries.items,
+        forget.items,
+        &forget_set,
+        &manifest,
+    );
     defer git.freeList(gpa, drop_lines);
 
     var remove_from_block: std.ArrayList([]const u8) = .empty;
@@ -737,7 +745,7 @@ fn cmdRm(
     defer extra_exclude.deinit(gpa);
     for (store_entries) |store_entry| {
         if (mem.eql(u8, store_entry.plain, Manifest.filename)) continue;
-        if (containsStoreEntry(forget.items, store_entry.plain)) continue;
+        if (forget_set.contains(store_entry.plain)) continue;
         if (manifest.covering(store_entry.plain) != null) continue;
         try extra_exclude.append(gpa, store_entry.plain);
     }
@@ -749,27 +757,31 @@ fn cmdRm(
 
     if (encrypt_err) |err| return failSync(&report, err);
     for (forget.items) |entry| {
-        std.debug.print(
-            "  public     {s}  (still on disk, now an ordinary untracked file)\n",
-            .{entry.plain},
-        );
+        const abs = try repo.absolutePath(entry.plain);
+        defer gpa.free(abs);
+        const status = if (fs.pathExists(io, abs))
+            "still on disk, now an ordinary untracked file"
+        else
+            "already deleted, removed from the store";
+        std.debug.print("  public     {s}  ({s})\n", .{ entry.plain, status });
     }
-    std.debug.print("{d} entr{s} removed from {s}\n", .{
-        removed_lines.items.len,
-        if (removed_lines.items.len == 1) "y" else "ies",
-        Manifest.filename,
-    });
-}
-
-fn containsStoreEntry(entries: []const sync.Entry, plain: []const u8) bool {
-    for (entries) |entry| {
-        if (mem.eql(u8, entry.plain, plain)) return true;
+    if (removed_lines.items.len > 0 or forget.items.len == 0) {
+        std.debug.print("{d} entr{s} removed from {s}\n", .{
+            removed_lines.items.len,
+            if (removed_lines.items.len == 1) "y" else "ies",
+            Manifest.filename,
+        });
+    } else {
+        std.debug.print("{d} stored file{s} made public\n", .{
+            forget.items.len,
+            if (forget.items.len == 1) "" else "s",
+        });
     }
-    return false;
 }
 
 fn collectUncovered(
     out: *std.ArrayList(sync.Entry),
+    seen: *std.StringHashMapUnmanaged(void),
     gpa: Allocator,
     store_entries: []const sync.Entry,
     entry: Manifest.Entry,
@@ -778,7 +790,9 @@ fn collectUncovered(
     for (store_entries) |store_entry| {
         if (!entry.covers(store_entry.plain)) continue;
         if (manifest.covering(store_entry.plain) != null) continue;
-        if (containsStoreEntry(out.items, store_entry.plain)) continue;
+        const gop = try seen.getOrPut(gpa, store_entry.plain);
+        if (gop.found_existing) continue;
+        errdefer _ = seen.remove(store_entry.plain);
         try out.append(gpa, store_entry);
     }
 }

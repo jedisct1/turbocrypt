@@ -1021,7 +1021,7 @@ fn analyze(ctx: *const Context, only: []const []const u8, report: *Report) ![]Pa
             if (!names.contains(path)) names.putAssumeCapacityNoClobber(try gpa.dupe(u8, path), {});
         }
         for (candidates.ignored) |path| {
-            // Once a file is already tracked in the store or state, .gitignore no longer excludes it.
+            // A .gitignore rule does not apply to a file already in the store, the same as with files git tracks.
             if (names.contains(path)) continue;
             try report.add(gpa, .ignored, path, "matches a .gitignore rule, not encrypted");
         }
@@ -1596,6 +1596,7 @@ pub fn excludeLinesToDrop(
     repo: *const Repo,
     removed: []const Manifest.Entry,
     forgotten: []const Entry,
+    forgotten_set: *const std.StringHashMapUnmanaged(void),
     remaining: *const Manifest,
 ) ![][]u8 {
     const gpa = repo.gpa;
@@ -1620,10 +1621,14 @@ pub fn excludeLinesToDrop(
             }
         }
         if (!drop) {
-            for (forgotten) |f| {
-                if (entry.covers(f.plain)) {
-                    drop = true;
-                    break;
+            if (!entry.is_dir) {
+                drop = forgotten_set.contains(entry.path);
+            } else {
+                for (forgotten) |f| {
+                    if (entry.covers(f.plain)) {
+                        drop = true;
+                        break;
+                    }
                 }
             }
         }

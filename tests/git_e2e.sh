@@ -494,6 +494,7 @@ mkdir -p hand && echo "keep" > hand/keep.txt && echo "drop" > hand/drop.txt && e
 quiet turbocrypt git add hand/ || fail "add hand"
 git commit -qm "add hand" || fail "commit hand"
 grep -v '^/hand/$' .gitprivate > .gitprivate.new && printf '/hand/keep.txt\n' >> .gitprivate.new && mv .gitprivate.new .gitprivate
+commit_all "hand edit" || fail "commit hand edit"
 quiet turbocrypt git rm hand/drop.txt || fail "rm hand/drop.txt"
 git check-ignore -q hand/drop.txt && fail "hand/drop.txt is still ignored after rm"
 expect_eq "$(git status --short hand/drop.txt)" "?? hand/drop.txt"
