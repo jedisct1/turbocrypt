@@ -315,7 +315,7 @@ pub fn validateDestination(
         if (!filename_crypto.isSafeComponent(component)) return Error.UnsafePath;
     }
     if (Manifest.isReservedPath(plain)) return Error.UnsafePath;
-    if (git.containsString(tracked, plain)) return Error.UnsafePath;
+    if (git.containsSorted(tracked, plain)) return Error.UnsafePath;
 
     const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
     var end: usize = 0;
@@ -574,6 +574,14 @@ pub const Context = struct {
             const rel = path[key_dir_len + 1 ..];
             const rel_repeated = if (unmerged.last()) |prev| mem.eql(u8, prev, rel) else false;
             if (!rel_repeated) try unmerged.append(gpa, try gpa.dupe(u8, rel));
+        }
+        const lessThan = struct {
+            fn f(_: void, a: []u8, b: []u8) bool {
+                return mem.lessThan(u8, a, b);
+            }
+        }.f;
+        if (!std.sort.isSorted([]u8, tracked.items, {}, lessThan)) {
+            mem.sort([]u8, tracked.items, {}, lessThan);
         }
         self.tracked = try tracked.toOwnedSlice(gpa);
         self.unmerged = try unmerged.toOwnedSlice(gpa);
@@ -1039,7 +1047,7 @@ fn analyze(ctx: *const Context, only: []const []const u8, report: *Report) ![]Pa
                 .old = ctx.state.get(plain),
                 .new = null,
                 .cur = null,
-                .tracked = git.containsString(ctx.tracked, plain),
+                .tracked = git.containsSorted(ctx.tracked, plain),
             },
         };
         errdefer freeInfo(gpa, &info);

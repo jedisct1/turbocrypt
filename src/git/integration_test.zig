@@ -493,7 +493,7 @@ test "decrypt keeps a file that became tracked upstream and tells a publish from
     try testing.expectEqualStrings("now public", kept);
 
     // Dropping it from the manifest as well, like turbocrypt git rm does, is a normal publish.
-    // Edit the file before publishing so cur != old and decrypt cannot rely on the unchanged-file branch.
+    // Editing it before publishing covers an upstream that changed the file too.
     try gitOk(gpa, io, &env, worktree, &.{ "reset", "--hard", "-q", "HEAD~1" });
     try sync.decrypt(&repo, keys, .{}, &report);
     try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text);

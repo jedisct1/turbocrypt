@@ -222,7 +222,7 @@ fn matchesPattern(path: []const u8, raw_pattern: []const u8) bool {
 
     // Match whole directory components so ".git/" does not exclude ".gitignore".
     if (mem.endsWith(u8, pattern, "/")) {
-        const dir_name = mem.trimStart(u8, pattern[0 .. pattern.len - 1], "/");
+        const dir_name = pattern[0 .. pattern.len - 1];
         if (dir_name.len == 0) return false;
         var components = Io.Dir.path.componentIterator(path);
         if (anchored or mem.findScalar(u8, dir_name, '/') != null) {
