@@ -275,6 +275,7 @@ pub fn encryptPath(
         if (component.len == 0) continue;
 
         const encrypted = try encrypt(gpa, component, filename_key);
+        errdefer gpa.free(encrypted);
         try components.append(gpa, encrypted);
     }
 

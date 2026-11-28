@@ -851,8 +851,8 @@ fn globalExcludesFile(ctx: *const Context) !?[]u8 {
         if (Io.Dir.path.isAbsolute(configured)) break :blk configured;
         defer gpa.free(configured);
         break :blk try ctx.repo.absolutePath(configured); // Git runs from the repository root.
-    } else if (env.get("XDG_CONFIG_HOME")) |xdg|
-        try Io.Dir.path.join(gpa, &.{ xdg, "git", "ignore" })
+    } else if (nonEmptyEnv(env, "XDG_CONFIG_HOME")) |xdg|
+        try Io.Dir.path.resolveAlloc(gpa, &.{ ctx.repo.toplevel, xdg, "git", "ignore" })
     else if (home) |dir|
         try Io.Dir.path.join(gpa, &.{ dir, ".config", "git", "ignore" })
     else
@@ -862,6 +862,12 @@ fn globalExcludesFile(ctx: *const Context) !?[]u8 {
         return null;
     }
     return candidate;
+}
+
+/// Git ignores an empty XDG variable but uses a relative one as is, so this follows the same rule.
+fn nonEmptyEnv(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const value = env.get(name) orelse return null;
+    return if (value.len > 0) value else null;
 }
 
 fn isExecutable(permissions: Io.File.Permissions) bool {
@@ -962,22 +968,28 @@ fn analyze(ctx: *const Context, only: []const []const u8, report: *Report) ![]Pa
         try gpa.alloc([]u8, 0);
     defer git.freeList(gpa, store_files);
 
+    try names.ensureTotalCapacity(gpa, store_files.len);
+    try ciphers.ensureTotalCapacity(gpa, store_files.len);
     for (store_files) |cipher_rel| {
         const plain = filename_crypto.decryptPathStrict(
             gpa,
             cipher_rel,
             ctx.keys.filename_key,
         ) catch {
-            try bad.append(gpa, try gpa.dupe(u8, cipher_rel));
+            try bad.ensureUnusedCapacity(gpa, 1);
+            bad.appendAssumeCapacity(try gpa.dupe(u8, cipher_rel));
             continue;
         };
-        errdefer gpa.free(plain);
-        if (!names.contains(plain)) {
-            try names.put(gpa, plain, {});
-            try ciphers.put(gpa, plain, try gpa.dupe(u8, cipher_rel));
-        } else {
+        if (names.contains(plain)) {
             gpa.free(plain);
+            continue;
         }
+        const cipher_copy = gpa.dupe(u8, cipher_rel) catch |err| {
+            gpa.free(plain);
+            return err;
+        };
+        names.putAssumeCapacityNoClobber(plain, {});
+        ciphers.putAssumeCapacityNoClobber(plain, cipher_copy);
     }
     for (bad.items) |b| {
         const shown = try gpa.print("{s}/{s}", .{ &ctx.store_rel, b });
@@ -985,15 +997,17 @@ fn analyze(ctx: *const Context, only: []const []const u8, report: *Report) ![]Pa
         try report.add(gpa, .bad, shown, "cannot decrypt the name");
     }
 
+    try names.ensureUnusedCapacity(gpa, ctx.state.map.count());
     for (ctx.state.map.keys()) |path| {
-        if (!names.contains(path)) try names.put(gpa, try gpa.dupe(u8, path), {});
+        if (!names.contains(path)) names.putAssumeCapacityNoClobber(try gpa.dupe(u8, path), {});
     }
 
     if (ctx.manifest) |manifest| {
         const candidates = try collectCandidates(ctx, manifest);
         defer candidates.deinit(gpa);
+        try names.ensureUnusedCapacity(gpa, candidates.files.len);
         for (candidates.files) |path| {
-            if (!names.contains(path)) try names.put(gpa, try gpa.dupe(u8, path), {});
+            if (!names.contains(path)) names.putAssumeCapacityNoClobber(try gpa.dupe(u8, path), {});
         }
         for (candidates.ignored) |path| {
             try report.add(gpa, .ignored, path, "matches a .gitignore rule, not encrypted");
@@ -1440,7 +1454,7 @@ fn encryptPlain(ctx: *const Context, info: *PathInfo, stage: *std.ArrayList([]u8
     const gpa = ctx.gpa;
     const io = ctx.io;
     var plain_bytes: ?[]u8 = null;
-    const cur = (try readCur(ctx, info.plain, &plain_bytes)) orelse return;
+    const cur = (try readCur(ctx, info.plain, &plain_bytes)) orelse return Error.ChangedDuringSync;
     defer gpa.free(plain_bytes.?);
 
     const cipher_rel = info.cipher_rel orelse blk: {
@@ -1518,13 +1532,13 @@ pub fn updateExcludeFile(
     }
     for (extra) |plain| {
         if (coveredByAny(manifests, plain)) continue;
+        try extra_lines.ensureUnusedCapacity(gpa, 1);
         const line = try gpa.print("/{s}", .{plain});
-        errdefer gpa.free(line);
         if (Manifest.parseLine(line) == null) {
             gpa.free(line);
             continue;
         }
-        try extra_lines.append(gpa, line);
+        extra_lines.appendAssumeCapacity(line);
         try add.append(gpa, line);
     }
 
@@ -1715,6 +1729,7 @@ const Pass = struct {
 };
 
 const merging_detail = "edit the plain file, then run: turbocrypt git encrypt --force <path>";
+const changed_detail = "changed while the sync ran, run it again";
 const no_baseline_detail = "plain file and entry differ and neither is known to be newer: " ++
     "keep the plain file with turbocrypt git encrypt --force <path>, " ++
     "or take the entry with turbocrypt git decrypt --force <path>";
@@ -1783,7 +1798,7 @@ fn applyWritePlain(ctx: *Context, info: *PathInfo, report: *Report) !bool {
             return false;
         },
         Error.ChangedDuringSync => {
-            try report.add(gpa, .conflict, info.plain, "changed while the sync ran, run it again");
+            try report.add(gpa, .conflict, info.plain, changed_detail);
             return false;
         },
         else => return err,
@@ -1847,7 +1862,18 @@ pub fn encrypt(
     for (pass.infos) |*info| {
         switch (info.decision) {
             .encrypt => {
-                try encryptPlain(ctx, info, &stage);
+                encryptPlain(ctx, info, &stage) catch |err| switch (err) {
+                    Error.ChangedDuringSync => {
+                        try report.add(
+                            gpa,
+                            .conflict,
+                            info.plain,
+                            changed_detail,
+                        );
+                        continue;
+                    },
+                    else => return err,
+                };
                 try recordBaseline(ctx, info);
                 try report.add(gpa, .encrypted, info.plain, "");
             },
@@ -1897,13 +1923,37 @@ pub fn decrypt(
         switch (info.decision) {
             .write_plain => _ = try applyWritePlain(ctx, info, report),
             .delete_plain => {
+                // A file that git tracks belongs to the repository now, so it is never deleted here.
+                if (git.containsString(ctx.tracked, info.plain)) {
+                    ctx.state.remove(gpa, info.plain);
+                    const still_covered = if (ctx.store_manifest) |m|
+                        m.covering(info.plain) != null
+                    else
+                        false;
+                    if (still_covered) {
+                        try report.add(
+                            gpa,
+                            .conflict,
+                            info.plain,
+                            "entry removed upstream, but file is tracked in git: make it public with turbocrypt git rm <path>, or keep it private with git rm --cached <path>",
+                        );
+                    } else {
+                        try report.add(
+                            gpa,
+                            .removed,
+                            info.plain,
+                            "published upstream, now tracked by git",
+                        );
+                    }
+                    continue;
+                }
                 deletePlain(ctx, info) catch |err| switch (err) {
                     Error.ChangedDuringSync => {
                         try report.add(
                             gpa,
                             .conflict,
                             info.plain,
-                            "changed while the sync ran, run it again",
+                            changed_detail,
                         );
                         continue;
                     },

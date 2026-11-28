@@ -129,7 +129,7 @@ pub fn getAppDataDir(
         },
         else => {
             if (environ_map.get("XDG_DATA_HOME")) |xdg_data| {
-                return try Io.Dir.path.join(gpa, &.{ xdg_data, appname });
+                if (Io.Dir.path.isAbsolute(xdg_data)) return try Io.Dir.path.join(gpa, &.{ xdg_data, appname });
             }
             const home = environ_map.get("HOME") orelse return error.EnvironmentVariableNotFound;
             return try Io.Dir.path.join(gpa, &.{ home, ".local", "share", appname });
@@ -306,4 +306,20 @@ test "save does not follow a planted temporary-file symlink" {
     var loaded = try load(gpa, io, &environ_map);
     defer loaded.deinit(gpa);
     try testing.expectEqual(3, loaded.threads.?);
+}
+
+test "empty or relative XDG_DATA_HOME falls back to HOME" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .macos) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var environ_map: std.process.Environ.Map = .init(gpa);
+    defer environ_map.deinit();
+    try environ_map.put("HOME", "/home/example");
+
+    for ([_][]const u8{ "", "relative/share" }) |bad_xdg| {
+        try environ_map.put("XDG_DATA_HOME", bad_xdg);
+        const dir = try getAppDataDir(gpa, &environ_map, "turbocrypt");
+        defer gpa.free(dir);
+        try testing.expectEqualStrings("/home/example/.local/share/turbocrypt", dir);
+    }
 }

@@ -1860,8 +1860,14 @@ fn sidecarTruncate(m: *Mount, path: []const u8, size: fuse.off_t, fi: ?*fuse.Fil
 
 /// Remove a real sidecar left by an earlier copy as well as the in-memory one.
 fn sidecarUnlink(m: *Mount, path: []const u8) !void {
+    try requireWritable(m);
     m.sidecars.remove(path);
     unlink(m, path) catch |err| if (err != error.FileNotFound) return err;
+}
+
+fn sidecarRename(m: *Mount, source: []const u8, target: []const u8) !void {
+    try requireWritable(m);
+    try m.sidecars.move(source, target);
 }
 
 fn cGetattr(path: [*:0]const u8, st: *fuse.Stat, fi: ?*fuse.FileInfo) callconv(.c) c_int {
@@ -1906,7 +1912,7 @@ fn cRename(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) callconv(.c) c
     const source = mem.span(from);
     const target = mem.span(to);
     if (sidecar.matches(source) != sidecar.matches(target)) return fuse.negErrno(.PERM);
-    if (sidecar.matches(source)) return result(m, m.sidecars.move(source, target));
+    if (sidecar.matches(source)) return result(m, sidecarRename(m, source, target));
     return result(m, rename(m, source, target, flags));
 }
 

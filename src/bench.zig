@@ -249,6 +249,8 @@ fn runOnThreads(
     derived_keys: crypto.DerivedKeys,
     comptime entry: fn (*ThreadContext) void,
 ) !bool {
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |thread| thread.join();
     for (threads, contexts, 0..) |*thread, *context, i| {
         const start = i * chunks_per_thread;
         context.* = .{
@@ -258,6 +260,7 @@ fn runOnThreads(
             .io = io,
         };
         thread.* = try std.Thread.spawn(.{}, entry, .{context});
+        spawned += 1;
     }
     for (threads) |thread| thread.join();
     mem.doNotOptimizeAway(outputs);
@@ -297,6 +300,7 @@ fn benchMultiThreadedInMemory(
 
         for (0..total_chunks) |_| {
             const data = try gpa.alloc(u8, chunk_size);
+            errdefer gpa.free(data);
             io.random(data);
             try test_data.append(gpa, data);
         }
@@ -309,6 +313,7 @@ fn benchMultiThreadedInMemory(
 
         for (0..total_chunks) |_| {
             const output = try gpa.alloc(u8, chunk_size + crypto.overhead_size);
+            errdefer gpa.free(output);
             try encrypted_outputs.append(gpa, output);
         }
 
@@ -320,6 +325,7 @@ fn benchMultiThreadedInMemory(
 
         for (0..total_chunks) |_| {
             const output = try gpa.alloc(u8, chunk_size);
+            errdefer gpa.free(output);
             try decrypted_outputs.append(gpa, output);
         }
 
@@ -444,7 +450,9 @@ const FileSet = struct {
             switch (operation) {
                 .encrypt => {
                     const source = try gpa.dupe(u8, path);
+                    errdefer gpa.free(source);
                     const dest = try gpa.print("{s}.enc", .{path});
+                    errdefer gpa.free(dest);
                     try pool.submitJob(.{
                         .source_path = source,
                         .dest_path = dest,
@@ -454,7 +462,9 @@ const FileSet = struct {
                 },
                 .decrypt => {
                     const source = try gpa.print("{s}.enc", .{path});
+                    errdefer gpa.free(source);
                     const dest = try gpa.print("{s}.dec", .{path});
+                    errdefer gpa.free(dest);
                     try pool.submitJob(.{
                         .source_path = source,
                         .dest_path = dest,
@@ -510,13 +520,12 @@ fn benchMultiThreaded(
         file_paths.deinit(gpa);
     }
 
-    var file_sizes: std.ArrayList(u64) = .empty;
-    defer file_sizes.deinit(gpa);
+    const file_sizes: [file_count]u64 = @splat(file_size);
 
+    try file_paths.ensureTotalCapacityPrecise(gpa, file_count);
     for (0..file_count) |i| {
         const path = try gpa.print("{s}/bench_input_{d}.dat", .{ tmp_dir, i });
-        try file_paths.append(gpa, path);
-        try file_sizes.append(gpa, file_size);
+        file_paths.appendAssumeCapacity(path);
 
         const file = try Io.Dir.createFile(.cwd(), io, path, .{});
         defer file.close(io);
@@ -534,7 +543,7 @@ fn benchMultiThreaded(
         .io = io,
         .derived_keys = derived_keys,
         .paths = file_paths.items,
-        .sizes = file_sizes.items,
+        .sizes = &file_sizes,
         .total_size = total_size,
     };
 

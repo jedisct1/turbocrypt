@@ -140,12 +140,13 @@ pub const Tracker = struct {
     }
 
     pub fn displayFinal(self: *Tracker) void {
+        const elapsed = self.start_time.untilNow(self.io);
+        self.stopDisplay();
         const files_done = self.getFilesProcessed();
         const files_failed = self.getFilesFailed();
         const bytes_done = self.getBytesProcessed();
         const total_files = self.getTotalFiles();
 
-        const elapsed = self.start_time.untilNow(self.io);
         const elapsed_ns = elapsed.raw.nanoseconds;
         const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
 

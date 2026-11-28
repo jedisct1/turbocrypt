@@ -435,3 +435,78 @@ test "an unencryptable private name aborts before writing" {
         if (mem.eql(u8, row.path, private_path)) try testing.expectEqual(.bad, row.kind);
     }
 }
+
+test "decrypt keeps a file that became tracked upstream and tells a publish from a conflict" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    if (!gitAvailable(gpa, io)) return error.SkipZigTest;
+
+    const base = "tmp/git_tracked_publish";
+    Io.Dir.deleteTree(.cwd(), io, base) catch {};
+    try Io.Dir.createDirPath(.cwd(), io, base);
+    defer Io.Dir.deleteTree(.cwd(), io, base) catch {};
+
+    const base_abs = try Io.Dir.realPathFileAlloc(.cwd(), io, base, gpa);
+    defer gpa.free(base_abs);
+    const home = try Io.Dir.path.join(gpa, &.{ base_abs, "home" });
+    defer gpa.free(home);
+    const worktree = try Io.Dir.path.join(gpa, &.{ base_abs, "repo" });
+    defer gpa.free(worktree);
+    var env = try Env.init(gpa, home);
+    defer env.deinit();
+
+    try gitOk(gpa, io, &env, base_abs, &.{ "init", "-q", "-b", "main", "repo" });
+    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "initial", "--allow-empty" });
+
+    var repo = try Repo.openAt(gpa, io, &env.map, worktree);
+    defer repo.deinit();
+    const keys = crypto.deriveKeys(@splat(13), null);
+    try cmd.setupStore(&repo);
+
+    try writeFile(gpa, io, worktree, "secret.md", "now public");
+    try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text ++ "/secret.md\n");
+    var report: sync.Report = .{};
+    defer report.deinit(gpa);
+    try sync.encrypt(&repo, keys, .{}, &report);
+    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "private secret" });
+
+    const entries = try sync.storeEntries(&repo, keys);
+    defer sync.freeEntries(gpa, entries);
+    const secret_entry = for (entries) |entry| {
+        if (mem.eql(u8, entry.plain, "secret.md")) break entry;
+    } else return error.TestUnexpectedResult;
+    const key_dir = sync.keyDirRel(keys);
+    const enc_path = try sync.storePath(gpa, &key_dir, secret_entry.cipher_rel);
+    defer gpa.free(enc_path);
+
+    // Tracking the file upstream while the manifest still lists it is a conflict.
+    try gitOk(gpa, io, &env, worktree, &.{ "rm", "-q", enc_path });
+    try gitOk(gpa, io, &env, worktree, &.{ "add", "-f", "secret.md" });
+    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "track secret" });
+
+    var conflict_report: sync.Report = .{};
+    defer conflict_report.deinit(gpa);
+    try sync.decrypt(&repo, keys, .{}, &conflict_report);
+    try testing.expectEqual(1, conflict_report.count(.conflict));
+    const kept = try readFile(gpa, io, worktree, "secret.md");
+    defer gpa.free(kept);
+    try testing.expectEqualStrings("now public", kept);
+
+    // Dropping it from the manifest as well, like turbocrypt git rm does, is a normal publish.
+    try gitOk(gpa, io, &env, worktree, &.{ "reset", "--hard", "-q", "HEAD~1" });
+    try sync.decrypt(&repo, keys, .{}, &report);
+    try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text);
+    try sync.encrypt(&repo, keys, .{}, &report);
+    try gitOk(gpa, io, &env, worktree, &.{ "rm", "-q", enc_path });
+    try gitOk(gpa, io, &env, worktree, &.{ "add", "-f", "secret.md" });
+    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "publish secret" });
+
+    var publish_report: sync.Report = .{};
+    defer publish_report.deinit(gpa);
+    try sync.decrypt(&repo, keys, .{}, &publish_report);
+    try testing.expectEqual(0, publish_report.count(.conflict));
+    try testing.expectEqual(1, publish_report.count(.removed));
+    const published = try readFile(gpa, io, worktree, "secret.md");
+    defer gpa.free(published);
+    try testing.expectEqualStrings("now public", published);
+}

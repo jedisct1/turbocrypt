@@ -35,6 +35,7 @@ const reserved_names = [_][]const u8{ ".gitignore", ".gitattributes", ".gitmodul
 pub const Error = error{
     UnsupportedLine,
     ReservedPath,
+    IsManifest,
     OutsideRepository,
 };
 
@@ -229,6 +230,7 @@ pub fn relativeToToplevel(
 /// Converts an existing user path into a manifest line.
 /// Only files and directories are allowed.
 /// Reserved paths stay public so Git can keep working.
+/// The manifest never lists itself, because turbocrypt already keeps it private.
 pub fn normalizeUserPath(
     gpa: Allocator,
     io: Io,
@@ -239,6 +241,7 @@ pub fn normalizeUserPath(
     const relative = try relativeToToplevel(gpa, toplevel, prefix, arg);
     defer gpa.free(relative);
     if (isReservedPath(relative)) return Error.ReservedPath;
+    if (std.ascii.eqlIgnoreCase(relative, filename)) return Error.IsManifest;
 
     const absolute = try Io.Dir.path.join(gpa, &.{ toplevel, relative });
     defer gpa.free(absolute);
@@ -477,6 +480,10 @@ test "user arguments become manifest lines relative to the top level" {
     try testing.expectError(
         Error.ReservedPath,
         normalizeUserPath(gpa, io, toplevel, "", ".gitignore"),
+    );
+    try testing.expectError(
+        Error.IsManifest,
+        normalizeUserPath(gpa, io, toplevel, "", ".GitPrivate"),
     );
     try testing.expectError(
         error.FileNotFound,

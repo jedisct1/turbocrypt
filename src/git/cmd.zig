@@ -499,7 +499,7 @@ fn cmdExportKey(
         gpa.free(pw);
     };
     if (flags.password) {
-        password = try prompt.password(gpa, io, "Password for the exported key: ", true);
+        password = try prompt.password(gpa, io, "Password for the exported key", true);
     }
 
     try keygen.writeKeyFile(gpa, io, flags.positional[0], key, password);
@@ -585,14 +585,7 @@ fn cmdAdd(
             repo.prefix,
             arg,
         ) catch |err| {
-            switch (err) {
-                Manifest.Error.OutsideRepository => std.debug.print("Error: {s} is outside the repository\n", .{arg}),
-                Manifest.Error.ReservedPath => std.debug.print("Error: {s} must stay tracked in clear for git to work\n", .{arg}),
-                Manifest.Error.UnsupportedLine => std.debug.print("Error: {s} contains characters that gitignore would misread\n", .{arg}),
-                error.IsSymlink => std.debug.print("Error: {s} is a symbolic link\n", .{arg}),
-                error.FileNotFound => std.debug.print("Error: {s} does not exist\n", .{arg}),
-                else => std.debug.print("Error: {s}: {}\n", .{ arg, err }),
-            }
+            explainPathError(arg, err);
             return err;
         };
         errdefer gpa.free(line);
@@ -693,7 +686,10 @@ fn cmdRm(
     for (flags.positional) |raw_arg| {
         const arg = try repo.canonicalArg(raw_arg);
         defer gpa.free(arg);
-        const line = try lineForArg(&repo, &manifest, arg);
+        const line = lineForArg(&repo, &manifest, arg) catch |err| {
+            explainPathError(arg, err);
+            return err;
+        };
         defer gpa.free(line);
         const entry = Manifest.parseLine(line) orelse {
             std.debug.print("Error: {s} is not a valid path\n", .{arg});
@@ -718,7 +714,10 @@ fn cmdRm(
 
     var report: sync.Report = .{};
     defer report.deinit(gpa);
-    sync.encrypt(&repo, keys, .{}, &report) catch |err| return failSync(&report, err);
+    const encrypt_err: ?anyerror = if (sync.encrypt(&repo, keys, .{}, &report)) |_|
+        null
+    else |err|
+        err;
 
     var removed_entries: std.ArrayList(Manifest.Entry) = .empty;
     defer removed_entries.deinit(gpa);
@@ -732,7 +731,12 @@ fn cmdRm(
     defer remove_from_block.deinit(gpa);
     for (removed_lines.items) |line| try remove_from_block.append(gpa, line);
     for (covered_lines) |line| try remove_from_block.append(gpa, line);
-    try sync.updateExcludeFile(&repo, &.{&manifest}, &.{}, remove_from_block.items);
+    sync.updateExcludeFile(&repo, &.{&manifest}, &.{}, remove_from_block.items) catch |exclude_err| {
+        if (encrypt_err) |err| return failSync(&report, err);
+        return exclude_err;
+    };
+
+    if (encrypt_err) |err| return failSync(&report, err);
     for (forget.items) |entry| {
         std.debug.print(
             "  public     {s}  (still on disk, now an ordinary untracked file)\n",
@@ -746,20 +750,34 @@ fn cmdRm(
     });
 }
 
+fn explainPathError(arg: []const u8, err: anyerror) void {
+    switch (err) {
+        Manifest.Error.OutsideRepository => std.debug.print("Error: {s} is outside the repository\n", .{arg}),
+        Manifest.Error.ReservedPath => std.debug.print("Error: {s} must stay tracked in clear for git to work\n", .{arg}),
+        Manifest.Error.IsManifest => std.debug.print("Error: {s} is the list of private files, turbocrypt manages it\n", .{arg}),
+        Manifest.Error.UnsupportedLine => std.debug.print("Error: {s} contains characters that gitignore would misread\n", .{arg}),
+        error.IsSymlink => std.debug.print("Error: {s} is a symbolic link\n", .{arg}),
+        error.FileNotFound => std.debug.print("Error: {s} does not exist\n", .{arg}),
+        else => std.debug.print("Error: {s}: {}\n", .{ arg, err }),
+    }
+}
+
 /// Finds the manifest line for an `rm` argument.
 /// Missing paths still work because both file and directory forms are considered.
 fn lineForArg(repo: *const Repo, manifest: *const Manifest, arg: []const u8) ![]u8 {
     const gpa = repo.gpa;
-    if (Manifest.normalizeUserPath(gpa, repo.io, repo.toplevel, repo.prefix, arg)) |line| {
-        return line;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    }
     const relative = try Manifest.relativeToToplevel(gpa, repo.toplevel, repo.prefix, arg);
     defer gpa.free(relative);
-    if (manifest.ownLine(relative)) |line| return gpa.dupe(u8, line);
-    return gpa.print("/{s}", .{relative});
+    const on_disk: ?[]u8 = Manifest.normalizeUserPath(gpa, repo.io, repo.toplevel, repo.prefix, arg) catch |err| switch (err) {
+        error.FileNotFound, error.IsSymlink => null,
+        else => return err,
+    };
+    if (on_disk) |line| if (manifest.contains(line)) return line;
+    if (manifest.ownLine(relative)) |line| {
+        if (on_disk) |unused| gpa.free(unused);
+        return gpa.dupe(u8, line);
+    }
+    return on_disk orelse gpa.print("/{s}", .{relative});
 }
 
 fn cmdStatus(

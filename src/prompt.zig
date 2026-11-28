@@ -9,6 +9,14 @@ const keygen = @import("keygen.zig");
 
 const max_password_length = 1024;
 
+pub const Error = error{
+    PasswordMismatch,
+    PasswordTooLong,
+    Interrupted,
+    GetConsoleModeFailure,
+    SetConsoleModeFailure,
+};
+
 /// Raw input is available through Windows consoles or POSIX termios.
 const supports_raw_mode = builtin.os.tag != .wasi;
 
@@ -33,6 +41,22 @@ extern "kernel32" fn SetConsoleMode(
 /// Prompts for a password and confirms it when requested.
 /// The caller owns the returned memory.
 pub fn password(
+    gpa: Allocator,
+    io: Io,
+    prompt_text: []const u8,
+    confirm: bool,
+) ![]u8 {
+    return readPassword(gpa, io, prompt_text, confirm) catch |err| {
+        switch (err) {
+            Error.PasswordTooLong => std.debug.print("Error: Passwords cannot be longer than {d} bytes\n", .{max_password_length}),
+            Error.PasswordMismatch => std.debug.print("Error: Passwords do not match\n", .{}),
+            else => {},
+        }
+        return err;
+    };
+}
+
+fn readPassword(
     gpa: Allocator,
     io: Io,
     prompt_text: []const u8,
@@ -66,41 +90,63 @@ pub fn password(
 
     var buffer: [max_password_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
-    const first = buffer[0..try readLine(input, io, &buffer, raw_input)];
+    var skip_newline = false;
+    const first = buffer[0..try readLine(input, io, &buffer, raw_input, &skip_newline)];
 
     if (confirm) {
         try stdout.writeStreamingAll(io, "Confirm password: ");
 
         var confirm_buffer: [max_password_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &confirm_buffer);
-        const second = confirm_buffer[0..try readLine(input, io, &confirm_buffer, raw_input)];
-        if (!std.mem.eql(u8, first, second)) return error.PasswordMismatch;
+        const second = confirm_buffer[0..try readLine(input, io, &confirm_buffer, raw_input, &skip_newline)];
+        if (!std.mem.eql(u8, first, second)) return Error.PasswordMismatch;
     }
 
     return gpa.dupe(u8, first);
 }
 
 /// Reads one password line into `buffer` and returns its length.
+/// Lines can end with LF, CR or CRLF, and the last one doesn't need an ending at all.
 /// In raw mode, backspace erases, Ctrl-C aborts, and Ctrl-D ends input.
-fn readLine(file: Io.File, io: Io, buffer: []u8, raw: bool) !usize {
+/// Pass the same `skip_newline` for every line, so that CRLF input doesn't turn into an extra empty line.
+fn readLine(
+    file: Io.File,
+    io: Io,
+    buffer: []u8,
+    raw: bool,
+    skip_newline: *bool,
+) !usize {
     var pos: usize = 0;
     var read_any = false;
     var byte_buf: [1]u8 = undefined;
+    defer std.crypto.secureZero(u8, &byte_buf);
 
-    while (pos < buffer.len) {
-        const bytes_read = try file.readStreaming(io, &.{&byte_buf});
-        if (bytes_read == 0) {
-            if (!read_any) return error.EndOfStream;
-            break;
+    while (true) {
+        const bytes_read = file.readStreaming(io, &.{&byte_buf}) catch |err| switch (err) {
+            error.EndOfStream => {
+                if (!read_any) return error.EndOfStream;
+                break;
+            },
+            else => return err,
+        };
+        if (bytes_read == 0) continue;
+
+        const byte = byte_buf[0];
+        if (skip_newline.*) {
+            skip_newline.* = false;
+            if (byte == '\n') continue;
         }
         read_any = true;
 
-        const byte = byte_buf[0];
-        if (byte == '\n' or byte == '\r') break;
+        if (byte == '\n') break;
+        if (byte == '\r') {
+            skip_newline.* = true;
+            break;
+        }
 
         if (raw) {
             switch (byte) {
-                0x03 => return error.Interrupted,
+                0x03 => return Error.Interrupted,
                 0x04 => {
                     if (pos == 0) return error.EndOfStream;
                     break;
@@ -117,6 +163,7 @@ fn readLine(file: Io.File, io: Io, buffer: []u8, raw: bool) !usize {
             }
         }
 
+        if (pos == buffer.len) return Error.PasswordTooLong;
         buffer[pos] = byte;
         pos += 1;
     }
@@ -131,7 +178,7 @@ fn setRawMode(file: Io.File, state: *TerminalState) !void {
         state.handle = handle;
 
         if (GetConsoleMode(handle, &state.original_mode) == .FALSE) {
-            return error.GetConsoleModeFailure;
+            return Error.GetConsoleModeFailure;
         }
 
         // Handle Ctrl-C ourselves so the console mode is restored first.
@@ -142,7 +189,7 @@ fn setRawMode(file: Io.File, state: *TerminalState) !void {
             ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
 
         if (SetConsoleMode(handle, new_mode) == .FALSE) {
-            return error.SetConsoleModeFailure;
+            return Error.SetConsoleModeFailure;
         }
     } else {
         state.* = try std.posix.tcgetattr(file.handle);
@@ -175,7 +222,7 @@ fn setRawMode(file: Io.File, state: *TerminalState) !void {
 fn restoreMode(file: Io.File, state: TerminalState) !void {
     if (builtin.os.tag == .windows) {
         if (SetConsoleMode(state.handle, state.original_mode) == .FALSE) {
-            return error.SetConsoleModeFailure;
+            return Error.SetConsoleModeFailure;
         }
     } else {
         try std.posix.tcsetattr(file.handle, .FLUSH, state);
@@ -189,4 +236,39 @@ pub fn isKeyPasswordProtected(io: Io, path: []const u8) !bool {
 
     const stat = try file.stat(io);
     return keygen.isProtectedFileSize(stat.size);
+}
+
+fn expectLines(io: Io, path: []const u8, data: []const u8, lines: []const []const u8) !void {
+    const testing = std.testing;
+    try Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = data });
+    const file = try Io.Dir.openFile(.cwd(), io, path, .{});
+    defer file.close(io);
+
+    var skip_newline = false;
+    var buffer: [max_password_length]u8 = undefined;
+    for (lines) |expected| {
+        const len = try readLine(file, io, &buffer, false, &skip_newline);
+        try testing.expectEqualStrings(expected, buffer[0..len]);
+    }
+    try testing.expectError(error.EndOfStream, readLine(file, io, &buffer, false, &skip_newline));
+}
+
+test "readLine accepts every line ending and enforces the length limit" {
+    const io = std.testing.io;
+    const root = "tmp/prompt_read_line";
+    Io.Dir.deleteTree(.cwd(), io, root) catch {};
+    try Io.Dir.createDirPath(.cwd(), io, root);
+    defer Io.Dir.deleteTree(.cwd(), io, root) catch {};
+
+    const path = root ++ "/input.txt";
+    try expectLines(io, path, "secret\r\nsecret\r\n", &.{ "secret", "secret" });
+    try expectLines(io, path, "secret\nsecret\n", &.{ "secret", "secret" });
+    try expectLines(io, path, "secret\rsecret\r", &.{ "secret", "secret" });
+    try expectLines(io, path, "secret", &.{"secret"});
+    try expectLines(io, path, "secret\r\n\r\nother", &.{ "secret", "", "other" });
+    try expectLines(io, path, "", &.{});
+
+    const longest: [max_password_length]u8 = @splat('a');
+    try expectLines(io, path, &(longest ++ "\n".* ++ longest ++ "\n".*), &.{ &longest, &longest });
+    try std.testing.expectError(Error.PasswordTooLong, expectLines(io, path, &(longest ++ "x\n".*), &.{&longest}));
 }

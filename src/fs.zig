@@ -199,7 +199,8 @@ pub fn isDir(io: Io, path: []const u8) !bool {
     return stat.kind == .directory;
 }
 
-/// Supports exact paths, suffixes, prefixes, and directory names at any depth.
+/// Supports exact paths, suffixes, prefixes, and directory names.
+/// A bare directory name like `node_modules/` matches at any depth, while `src/gen/` or `/build/` only match from the top.
 pub fn matchesExcludePattern(
     relative_path: []const u8,
     patterns: std.ArrayList([]const u8),
@@ -215,8 +216,19 @@ pub fn matchesExcludePattern(
 fn matchesPattern(path: []const u8, pattern: []const u8) bool {
     // Match whole directory components so ".git/" does not exclude ".gitignore".
     if (mem.endsWith(u8, pattern, "/")) {
-        const dir_name = pattern[0 .. pattern.len - 1];
+        const anchored = mem.startsWith(u8, pattern, "/");
+        const dir_name = mem.trimStart(u8, pattern[0 .. pattern.len - 1], "/");
+        if (dir_name.len == 0) return false;
         var components = Io.Dir.path.componentIterator(path);
+        if (anchored or mem.findScalar(u8, dir_name, '/') != null) {
+            var expected = mem.splitScalar(u8, dir_name, '/');
+            while (expected.next()) |part| {
+                if (part.len == 0) return false;
+                const component = components.next() orelse return false;
+                if (!mem.eql(u8, component.name, part)) return false;
+            }
+            return true;
+        }
         while (components.next()) |component| {
             if (mem.eql(u8, component.name, dir_name)) return true;
         }
@@ -402,6 +414,17 @@ test "exclude patterns match extensions and whole directory components" {
     try testing.expect(matchesExcludePattern("src/node_modules/x.js", patterns));
     try testing.expect(matchesExcludePattern("my_node_modules/node_modules/x.js", patterns));
     try testing.expect(!matchesExcludePattern("my_node_modules/x.js", patterns));
+
+    try patterns.append(gpa, "src/generated/");
+    try testing.expect(matchesExcludePattern("src/generated/out.zig", patterns));
+    try testing.expect(matchesExcludePattern("src/generated/sub/out.zig", patterns));
+    try testing.expect(!matchesExcludePattern("src/generated_other/out.zig", patterns));
+    try testing.expect(!matchesExcludePattern("other/src/generated/out.zig", patterns));
+
+    try patterns.append(gpa, "/build/");
+    try testing.expect(matchesExcludePattern("build/app", patterns));
+    try testing.expect(matchesExcludePattern("build/sub/app", patterns));
+    try testing.expect(!matchesExcludePattern("src/build/app", patterns));
 }
 
 test "pathRelation tells the same place, descendants and other paths apart" {

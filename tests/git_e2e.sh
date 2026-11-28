@@ -484,4 +484,9 @@ mkdir real && echo "secret" > real/secret.md && ln -s real link || fail "setup"
 quiet turbocrypt git add link/secret.md && fail "add through a symlinked directory succeeded"
 grep -q 'link/secret.md' .gitprivate && fail "the private list gained a path git never reports"
 
+step ".gitprivate cannot be added or removed manually"
+quiet turbocrypt git add .gitprivate && fail "add of .gitprivate succeeded"
+quiet turbocrypt git rm .gitprivate && fail "rm of .gitprivate succeeded"
+git check-ignore -q .gitprivate || fail ".gitprivate is no longer ignored"
+
 printf 'All git integration steps passed\n'

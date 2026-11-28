@@ -234,6 +234,7 @@ fn parseOptions(
     args: []const []const u8,
 ) !ParsedArgs {
     var opts: Options = .{};
+    errdefer opts.deinit(gpa);
     var positional: std.ArrayList([]const u8) = .empty;
     defer positional.deinit(gpa);
 
@@ -304,6 +305,7 @@ fn parseOptions(
             }
             i += 1;
             const pattern_copy = try gpa.dupe(u8, args[i]);
+            errdefer gpa.free(pattern_copy);
             try opts.exclude_patterns.append(gpa, pattern_copy);
         } else if (mem.startsWith(u8, arg, "--")) {
             std.debug.print("Error: Unknown option '{s}'\n", .{arg});
@@ -339,6 +341,7 @@ fn parseOptions(
     if (cfg.exclude_patterns.len > 0 and opts.exclude_patterns.items.len == 0) {
         for (cfg.exclude_patterns) |pattern| {
             const pattern_copy = try gpa.dupe(u8, pattern);
+            errdefer gpa.free(pattern_copy);
             try opts.exclude_patterns.append(gpa, pattern_copy);
         }
     }
@@ -426,13 +429,7 @@ fn cmdKeygen(
     };
 
     if (opts.password) {
-        password_buf = prompt.password(gpa, io, "Enter password to protect key", true) catch |err| {
-            if (err == error.PasswordMismatch) {
-                std.debug.print("Error: Passwords do not match\n", .{});
-                return error.PasswordMismatch;
-            }
-            return err;
-        };
+        password_buf = try prompt.password(gpa, io, "Enter password to protect key", true);
     }
 
     try keygen.writeKeyFile(gpa, io, output_path, key, password_buf);
@@ -1049,6 +1046,7 @@ fn cmdVerify(
 
         for (scanned.files.items) |file| {
             const source_path_dup = try gpa.dupe(u8, file.source_path);
+            errdefer gpa.free(source_path_dup);
             try pool.submitJob(.{
                 .source_path = source_path_dup,
                 .dest_path = null,
@@ -1062,10 +1060,9 @@ fn cmdVerify(
 
         if (pool.hadErrors()) {
             std.debug.print("\nVerification completed with errors. Some files failed verification.\n", .{});
-            std.process.exit(1);
-        } else {
-            std.debug.print("\nAll files verified successfully!\n", .{});
+            return error.VerificationFailed;
         }
+        std.debug.print("\nAll files verified successfully!\n", .{});
     } else {
         if (fs.matchesExcludePattern(source_path, opts.exclude_patterns)) {
             std.debug.print("Skipping excluded file: {s}\n", .{source_path});
@@ -1111,9 +1108,10 @@ const ListContext = struct {
         const stat = try Io.Dir.statFile(.cwd(), self.io, full_path, .{});
         const file_size = stat.size;
 
-        const path_copy = try self.gpa.dupe(u8, relative_path);
-        try self.file_paths.append(self.gpa, path_copy);
-        try self.file_sizes.append(self.gpa, file_size);
+        try self.file_paths.ensureUnusedCapacity(self.gpa, 1);
+        try self.file_sizes.ensureUnusedCapacity(self.gpa, 1);
+        self.file_paths.appendAssumeCapacity(try self.gpa.dupe(u8, relative_path));
+        self.file_sizes.appendAssumeCapacity(file_size);
 
         self.total_bytes += file_size;
         self.total_files += 1;
@@ -1875,6 +1873,14 @@ test "commands reject unsupported arguments before side effects" {
     defer gpa.free(config_path);
     try testing.expect(!fs.pathExists(io, config_path));
     try testing.expectError(error.InvalidArguments, cmdBench(gpa, io, &.{"ignored"}));
+    try testing.expectError(
+        error.InvalidArguments,
+        parseOptions(gpa, io, &environ_map, &.{ "--exclude", "*.log", "--unknown" }),
+    );
+    try testing.expectError(
+        error.InvalidArguments,
+        parseOptions(gpa, io, &environ_map, &.{ "--in-place", "--encrypted-filenames", "--exclude", "*.tmp", "src" }),
+    );
 
     const key: [keygen.key_length]u8 = @splat(0x5a);
     try keygen.writeKeyFile(gpa, io, key_path, key, null);
@@ -2210,6 +2216,31 @@ test "in-place suffix mode refuses a file that is both an input and an output" {
     }
 }
 
+test "directory verification returns an error instead of exiting on bad files" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const root = "tmp/main_verify_failure";
+    const source = root ++ "/source";
+    const key_path = root ++ "/key";
+
+    Io.Dir.deleteTree(.cwd(), io, root) catch {};
+    try Io.Dir.createDirPath(.cwd(), io, source);
+    defer Io.Dir.deleteTree(.cwd(), io, root) catch {};
+    try Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = source ++ "/bad.enc",
+        .data = "not ciphertext",
+    });
+    try keygen.writeKeyFile(gpa, io, key_path, @splat(9), null);
+
+    var environ_map = try Config.testEnviron(gpa, root);
+    defer environ_map.deinit();
+    const args = [_][]const u8{ "--threads", "1", "--key", key_path, source };
+    try testing.expectError(
+        error.VerificationFailed,
+        cmdVerify(gpa, io, &environ_map, &args),
+    );
+}
+
 // Include tests that belong to the command-line dependencies.
 test {
     _ = @import("keygen.zig");
@@ -2222,6 +2253,7 @@ test {
     _ = @import("git.zig");
     _ = @import("worker.zig");
     _ = @import("progress.zig");
+    _ = @import("prompt.zig");
     _ = @import("filename_crypto.zig");
     _ = @import("unicode.zig");
     _ = @import("git/Manifest.zig");
