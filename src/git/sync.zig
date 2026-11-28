@@ -1588,12 +1588,14 @@ fn readExcludeText(repo: *const Repo) !?[]u8 {
     };
 }
 
-/// Finds generated exclude lines covered only by entries being removed.
-/// Removing them lets those files become ordinary untracked files after `rm`.
+/// Finds generated exclude lines that should be dropped after `rm`.
+/// This includes lines covered by removed manifest entries, and stale lines that
+/// cover forgotten store entries even though the manifest no longer lists them.
 /// Caller owns the returned memory.
-pub fn excludeLinesCoveredBy(
+pub fn excludeLinesToDrop(
     repo: *const Repo,
     removed: []const Manifest.Entry,
+    forgotten: []const Entry,
     remaining: *const Manifest,
 ) ![][]u8 {
     const gpa = repo.gpa;
@@ -1610,11 +1612,22 @@ pub fn excludeLinesCoveredBy(
     for (lines) |line| {
         const entry = Manifest.parseLine(line) orelse continue;
         if (mem.eql(u8, entry.path, Manifest.filename)) continue;
-        var covered = false;
+        if (remaining.contains(line)) continue;
+        var drop = false;
         for (removed) |r| {
-            if (r.covers(entry.path) or mem.eql(u8, r.path, entry.path)) covered = true;
+            if (r.covers(entry.path) or mem.eql(u8, r.path, entry.path)) {
+                if (remaining.covering(entry.path) == null) drop = true;
+            }
         }
-        if (!covered or remaining.covering(entry.path) != null) continue;
+        if (!drop) {
+            for (forgotten) |f| {
+                if (entry.covers(f.plain)) {
+                    drop = true;
+                    break;
+                }
+            }
+        }
+        if (!drop) continue;
         try out.append(gpa, try gpa.dupe(u8, line));
     }
     return out.toOwnedSlice(gpa);

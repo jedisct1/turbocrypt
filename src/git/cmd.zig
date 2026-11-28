@@ -697,15 +697,15 @@ fn cmdRm(
         };
         if (manifest.remove(gpa, line)) {
             try removed_lines.append(gpa, try gpa.dupe(u8, line));
-            for (store_entries) |store_entry| {
-                if (!entry.covers(store_entry.plain)) continue;
-                if (manifest.covering(store_entry.plain) != null) continue;
-                try forget.append(gpa, store_entry);
-            }
+            try collectUncovered(&forget, gpa, store_entries, entry, &manifest);
         } else if (manifest.covering(entry.path)) |cover| {
             std.debug.print("{s} stays private through {s}. Move it out of that directory, or remove the directory line.\n", .{ arg, cover });
         } else {
-            std.debug.print("{s} was not private\n", .{arg});
+            const before = forget.items.len;
+            try collectUncovered(&forget, gpa, store_entries, entry, &manifest);
+            if (forget.items.len == before) {
+                std.debug.print("{s} was not private\n", .{arg});
+            }
         }
     }
 
@@ -724,14 +724,25 @@ fn cmdRm(
     for (removed_lines.items) |line| {
         if (Manifest.parseLine(line)) |entry| try removed_entries.append(gpa, entry);
     }
-    const covered_lines = try sync.excludeLinesCoveredBy(&repo, removed_entries.items, &manifest);
-    defer git.freeList(gpa, covered_lines);
+    const drop_lines = try sync.excludeLinesToDrop(&repo, removed_entries.items, forget.items, &manifest);
+    defer git.freeList(gpa, drop_lines);
 
     var remove_from_block: std.ArrayList([]const u8) = .empty;
     defer remove_from_block.deinit(gpa);
     for (removed_lines.items) |line| try remove_from_block.append(gpa, line);
-    for (covered_lines) |line| try remove_from_block.append(gpa, line);
-    sync.updateExcludeFile(&repo, &.{&manifest}, &.{}, remove_from_block.items) catch |exclude_err| {
+    for (drop_lines) |line| try remove_from_block.append(gpa, line);
+
+    // Keep remaining uncovered store entries excluded when a stale directory line is dropped.
+    var extra_exclude: std.ArrayList([]const u8) = .empty;
+    defer extra_exclude.deinit(gpa);
+    for (store_entries) |store_entry| {
+        if (mem.eql(u8, store_entry.plain, Manifest.filename)) continue;
+        if (containsStoreEntry(forget.items, store_entry.plain)) continue;
+        if (manifest.covering(store_entry.plain) != null) continue;
+        try extra_exclude.append(gpa, store_entry.plain);
+    }
+
+    sync.updateExcludeFile(&repo, &.{&manifest}, extra_exclude.items, remove_from_block.items) catch |exclude_err| {
         if (encrypt_err) |err| return failSync(&report, err);
         return exclude_err;
     };
@@ -748,6 +759,28 @@ fn cmdRm(
         if (removed_lines.items.len == 1) "y" else "ies",
         Manifest.filename,
     });
+}
+
+fn containsStoreEntry(entries: []const sync.Entry, plain: []const u8) bool {
+    for (entries) |entry| {
+        if (mem.eql(u8, entry.plain, plain)) return true;
+    }
+    return false;
+}
+
+fn collectUncovered(
+    out: *std.ArrayList(sync.Entry),
+    gpa: Allocator,
+    store_entries: []const sync.Entry,
+    entry: Manifest.Entry,
+    manifest: *const Manifest,
+) !void {
+    for (store_entries) |store_entry| {
+        if (!entry.covers(store_entry.plain)) continue;
+        if (manifest.covering(store_entry.plain) != null) continue;
+        if (containsStoreEntry(out.items, store_entry.plain)) continue;
+        try out.append(gpa, store_entry);
+    }
 }
 
 fn explainPathError(arg: []const u8, err: anyerror) void {

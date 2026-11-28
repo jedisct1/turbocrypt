@@ -489,4 +489,17 @@ quiet turbocrypt git add .gitprivate && fail "add of .gitprivate succeeded"
 quiet turbocrypt git rm .gitprivate && fail "rm of .gitprivate succeeded"
 git check-ignore -q .gitprivate || fail ".gitprivate is no longer ignored"
 
+step "rm publishes a stored file whose manifest line was removed by hand"
+mkdir -p hand && echo "keep" > hand/keep.txt && echo "drop" > hand/drop.txt && echo "stay" > hand/stay.txt
+quiet turbocrypt git add hand/ || fail "add hand"
+git commit -qm "add hand" || fail "commit hand"
+grep -v '^/hand/$' .gitprivate > .gitprivate.new && printf '/hand/keep.txt\n' >> .gitprivate.new && mv .gitprivate.new .gitprivate
+quiet turbocrypt git rm hand/drop.txt || fail "rm hand/drop.txt"
+git check-ignore -q hand/drop.txt && fail "hand/drop.txt is still ignored after rm"
+expect_eq "$(git status --short hand/drop.txt)" "?? hand/drop.txt"
+git check-ignore -q hand/stay.txt || fail "hand/stay.txt was exposed when hand/ was dropped"
+git check-ignore -q hand/keep.txt || fail "hand/keep.txt was exposed"
+turbocrypt git show hand/drop.txt > "$work/show_hand.log" 2>&1 || fail "show hand/drop.txt"
+grep -q '^Entry      : removed$' "$work/show_hand.log" || fail "hand/drop.txt still has a store entry"
+
 printf 'All git integration steps passed\n'
