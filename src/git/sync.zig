@@ -1021,6 +1021,8 @@ fn analyze(ctx: *const Context, only: []const []const u8, report: *Report) ![]Pa
             if (!names.contains(path)) names.putAssumeCapacityNoClobber(try gpa.dupe(u8, path), {});
         }
         for (candidates.ignored) |path| {
+            // Once a file is already tracked in the store or state, .gitignore no longer excludes it.
+            if (names.contains(path)) continue;
             try report.add(gpa, .ignored, path, "matches a .gitignore rule, not encrypted");
         }
     }

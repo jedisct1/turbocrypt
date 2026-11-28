@@ -16,6 +16,7 @@ pub fn containsString(list: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// The list must be sorted in byte order, as `git ls-files` prints it.
 pub fn containsSorted(list: []const []const u8, needle: []const u8) bool {
     return std.sort.binarySearch([]const u8, list, needle, struct {
         fn order(target: []const u8, item: []const u8) std.math.Order {

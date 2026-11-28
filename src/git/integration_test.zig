@@ -523,3 +523,47 @@ test "decrypt keeps a file that became tracked upstream and tells a publish from
     try testing.expectEqual(0, follow_up.count(.removed));
     try testing.expectEqual(0, follow_up.count(.conflict));
 }
+
+test "a stored file matching .gitignore is not reported as ignored" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    if (!gitAvailable(gpa, io)) return error.SkipZigTest;
+
+    const base = "tmp/git_stored_gitignore";
+    Io.Dir.deleteTree(.cwd(), io, base) catch {};
+    try Io.Dir.createDirPath(.cwd(), io, base);
+    defer Io.Dir.deleteTree(.cwd(), io, base) catch {};
+
+    const base_abs = try Io.Dir.realPathFileAlloc(.cwd(), io, base, gpa);
+    defer gpa.free(base_abs);
+    const home = try Io.Dir.path.join(gpa, &.{ base_abs, "home" });
+    defer gpa.free(home);
+    const worktree = try Io.Dir.path.join(gpa, &.{ base_abs, "repo" });
+    defer gpa.free(worktree);
+    var env = try Env.init(gpa, home);
+    defer env.deinit();
+
+    try gitOk(gpa, io, &env, base_abs, &.{ "init", "-q", "-b", "main", "repo" });
+    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "initial", "--allow-empty" });
+
+    var repo = try Repo.openAt(gpa, io, &env.map, worktree);
+    defer repo.deinit();
+    const keys = crypto.deriveKeys(@splat(14), null);
+    try cmd.setupStore(&repo);
+
+    try writeFile(gpa, io, worktree, "private/app.lock", "v1");
+    try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text ++ "/private/\n");
+    var initial: sync.Report = .{};
+    defer initial.deinit(gpa);
+    try sync.encrypt(&repo, keys, .{}, &initial);
+    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "store lock" });
+
+    try writeFile(gpa, io, worktree, ".gitignore", "*.lock\n");
+    try writeFile(gpa, io, worktree, "private/app.lock", "v2");
+
+    var report: sync.Report = .{};
+    defer report.deinit(gpa);
+    try sync.encrypt(&repo, keys, .{}, &report);
+    try testing.expectEqual(0, report.count(.ignored));
+    try testing.expectEqual(1, report.count(.encrypted));
+}
