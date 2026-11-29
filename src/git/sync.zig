@@ -352,12 +352,12 @@ pub fn listStore(
         files.deinit(gpa);
     }
     try listStoreDir(gpa, io, store_abs, "", &files, bad);
-    mem.sort([]u8, files.items, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    mem.sort([]u8, files.items, {}, lessThan);
     return files.toOwnedSlice(gpa);
+}
+
+fn lessThan(_: void, a: []u8, b: []u8) bool {
+    return mem.lessThan(u8, a, b);
 }
 
 fn listStoreDir(
@@ -575,14 +575,7 @@ pub const Context = struct {
             const rel_repeated = if (unmerged.last()) |prev| mem.eql(u8, prev, rel) else false;
             if (!rel_repeated) try unmerged.append(gpa, try gpa.dupe(u8, rel));
         }
-        const lessThan = struct {
-            fn f(_: void, a: []u8, b: []u8) bool {
-                return mem.lessThan(u8, a, b);
-            }
-        }.f;
-        if (!std.sort.isSorted([]u8, tracked.items, {}, lessThan)) {
-            mem.sort([]u8, tracked.items, {}, lessThan);
-        }
+        if (!std.sort.isSorted([]u8, tracked.items, {}, lessThan)) mem.sort([]u8, tracked.items, {}, lessThan);
         self.tracked = try tracked.toOwnedSlice(gpa);
         self.unmerged = try unmerged.toOwnedSlice(gpa);
     }
@@ -995,10 +988,8 @@ fn analyze(ctx: *const Context, only: []const []const u8, report: *Report) ![]Pa
             gpa.free(plain);
             continue;
         }
-        const cipher_copy = gpa.dupe(u8, cipher_rel) catch |err| {
-            gpa.free(plain);
-            return err;
-        };
+        errdefer gpa.free(plain);
+        const cipher_copy = try gpa.dupe(u8, cipher_rel);
         names.putAssumeCapacityNoClobber(plain, {});
         ciphers.putAssumeCapacityNoClobber(plain, cipher_copy);
     }
@@ -1588,15 +1579,42 @@ fn readExcludeText(repo: *const Repo) !?[]u8 {
     };
 }
 
-/// Finds generated exclude lines that should be dropped after `rm`.
-/// This includes lines covered by removed manifest entries, and stale lines that
-/// cover forgotten store entries even though the manifest no longer lists them.
-/// Caller owns the returned memory.
-pub fn excludeLinesToDrop(
+/// Rewrites the exclude block after `rm`, so the files it made public show up in git again.
+/// Stored files that .gitprivate no longer lists stay hidden, even when an old directory line that covered them goes away.
+pub fn updateExcludeAfterRm(
+    repo: *const Repo,
+    remaining: *const Manifest,
+    removed_lines: []const []const u8,
+    forgotten: *const std.array_hash_map.String(Entry),
+    store_entries: []const Entry,
+) !void {
+    const gpa = repo.gpa;
+    var removed: std.ArrayList(Manifest.Entry) = .empty;
+    defer removed.deinit(gpa);
+    for (removed_lines) |line| {
+        if (Manifest.parseLine(line)) |entry| try removed.append(gpa, entry);
+    }
+    const stale = try staleExcludeLines(repo, removed.items, forgotten, remaining);
+    defer git.freeList(gpa, stale);
+
+    var drop: std.ArrayList([]const u8) = .empty;
+    defer drop.deinit(gpa);
+    try drop.appendSlice(gpa, removed_lines);
+    for (stale) |line| try drop.append(gpa, line);
+
+    var still_stored: std.ArrayList([]const u8) = .empty;
+    defer still_stored.deinit(gpa);
+    for (store_entries) |entry| {
+        if (!forgotten.contains(entry.plain)) try still_stored.append(gpa, entry.plain);
+    }
+    try updateExcludeFile(repo, &.{remaining}, still_stored.items, drop.items);
+}
+
+/// Finds the generated exclude lines that no longer hide anything private once `rm` is done.
+fn staleExcludeLines(
     repo: *const Repo,
     removed: []const Manifest.Entry,
-    forgotten: []const Entry,
-    forgotten_set: *const std.StringHashMapUnmanaged(void),
+    forgotten: *const std.array_hash_map.String(Entry),
     remaining: *const Manifest,
 ) ![][]u8 {
     const gpa = repo.gpa;
@@ -1614,28 +1632,20 @@ pub fn excludeLinesToDrop(
         const entry = Manifest.parseLine(line) orelse continue;
         if (mem.eql(u8, entry.path, Manifest.filename)) continue;
         if (remaining.contains(line)) continue;
-        var drop = false;
-        for (removed) |r| {
-            if (r.covers(entry.path) or mem.eql(u8, r.path, entry.path)) {
-                if (remaining.covering(entry.path) == null) drop = true;
-            }
-        }
-        if (!drop) {
-            if (!entry.is_dir) {
-                drop = forgotten_set.contains(entry.path);
-            } else {
-                for (forgotten) |f| {
-                    if (entry.covers(f.plain)) {
-                        drop = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!drop) continue;
-        try out.append(gpa, try gpa.dupe(u8, line));
+        const covered_by_removed = remaining.covering(entry.path) == null and for (removed) |r| {
+            if (r.covers(entry.path) or mem.eql(u8, r.path, entry.path)) break true;
+        } else false;
+        if (covered_by_removed or coversAnyKey(entry, forgotten)) try out.append(gpa, try gpa.dupe(u8, line));
     }
     return out.toOwnedSlice(gpa);
+}
+
+fn coversAnyKey(entry: Manifest.Entry, map: *const std.array_hash_map.String(Entry)) bool {
+    if (!entry.is_dir) return map.contains(entry.path);
+    for (map.keys()) |plain| {
+        if (entry.covers(plain)) return true;
+    }
+    return false;
 }
 
 /// Removes store entries from disk, the index, and synchronization state.
@@ -1772,6 +1782,9 @@ const no_baseline_detail = "plain file and entry differ and neither is known to 
 const both_changed_detail = "changed here and upstream: " ++
     "keep your version with turbocrypt git encrypt --force <path>, " ++
     "or take the upstream one with turbocrypt git decrypt --force <path>";
+const tracked_detail = "entry removed upstream, but file is tracked in git: " ++
+    "make it public with turbocrypt git rm <path>, " ++
+    "or keep it private with git rm --cached <path>";
 const removed_detail = "entry removed upstream, plain file kept: " ++
     "delete it with turbocrypt git decrypt --force <path>, " ++
     "or keep it private with turbocrypt git add <path>";
@@ -1900,12 +1913,7 @@ pub fn encrypt(
             .encrypt => {
                 encryptPlain(ctx, info, &stage) catch |err| switch (err) {
                     Error.ChangedDuringSync => {
-                        try report.add(
-                            gpa,
-                            .conflict,
-                            info.plain,
-                            changed_detail,
-                        );
+                        try report.add(gpa, .conflict, info.plain, changed_detail);
                         continue;
                     },
                     else => return err,
@@ -1961,12 +1969,7 @@ pub fn decrypt(
             .delete_plain => {
                 deletePlain(ctx, info) catch |err| switch (err) {
                     Error.ChangedDuringSync => {
-                        try report.add(
-                            gpa,
-                            .conflict,
-                            info.plain,
-                            changed_detail,
-                        );
+                        try report.add(gpa, .conflict, info.plain, changed_detail);
                         continue;
                     },
                     else => return err,
@@ -1977,24 +1980,11 @@ pub fn decrypt(
             .keep_tracked => {
                 // A file that git tracks belongs to the repository now, so it is never deleted here.
                 ctx.state.remove(gpa, info.plain);
-                const still_covered = if (ctx.store_manifest) |m|
-                    m.covering(info.plain) != null
-                else
-                    false;
-                if (still_covered) {
-                    try report.add(
-                        gpa,
-                        .conflict,
-                        info.plain,
-                        "entry removed upstream, but file is tracked in git: make it public with turbocrypt git rm <path>, or keep it private with git rm --cached <path>",
-                    );
+                const still_private = if (ctx.store_manifest) |m| m.covering(info.plain) != null else false;
+                if (still_private) {
+                    try report.add(gpa, .conflict, info.plain, tracked_detail);
                 } else {
-                    try report.add(
-                        gpa,
-                        .removed,
-                        info.plain,
-                        "published upstream, now tracked by git",
-                    );
+                    try report.add(gpa, .removed, info.plain, "published upstream, now tracked by git");
                 }
             },
             .record => {

@@ -90,6 +90,48 @@ fn gitAvailable(gpa: Allocator, io: Io) bool {
     return result.term == .exited and result.term.exited == 0;
 }
 
+/// A repository with an empty first commit and a store, in its own directory under tmp/.
+/// Initialize it in place, because the repository keeps a pointer to the environment.
+const Fixture = struct {
+    gpa: Allocator,
+    io: Io,
+    base: []const u8,
+    worktree: []u8,
+    env: Env,
+    repo: Repo,
+
+    fn init(self: *Fixture, gpa: Allocator, io: Io, base: []const u8) !void {
+        Io.Dir.deleteTree(.cwd(), io, base) catch {};
+        try Io.Dir.createDirPath(.cwd(), io, base);
+        errdefer Io.Dir.deleteTree(.cwd(), io, base) catch {};
+
+        const base_abs = try Io.Dir.realPathFileAlloc(.cwd(), io, base, gpa);
+        defer gpa.free(base_abs);
+        const home = try Io.Dir.path.join(gpa, &.{ base_abs, "home" });
+        defer gpa.free(home);
+        self.worktree = try Io.Dir.path.join(gpa, &.{ base_abs, "repo" });
+        errdefer gpa.free(self.worktree);
+        self.env = try Env.init(gpa, home);
+        errdefer self.env.deinit();
+
+        try gitOk(gpa, io, &self.env, base_abs, &.{ "init", "-q", "-b", "main", "repo" });
+        try gitOk(gpa, io, &self.env, self.worktree, &.{ "commit", "-qm", "initial", "--allow-empty" });
+        self.repo = try Repo.openAt(gpa, io, &self.env.map, self.worktree);
+        errdefer self.repo.deinit();
+        try cmd.setupStore(&self.repo);
+        self.gpa = gpa;
+        self.io = io;
+        self.base = base;
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.repo.deinit();
+        self.env.deinit();
+        self.gpa.free(self.worktree);
+        Io.Dir.deleteTree(.cwd(), self.io, self.base) catch {};
+    }
+};
+
 test "a private store round trips through a clone and detects tampering" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -384,27 +426,11 @@ test "an unencryptable private name aborts before writing" {
     const io = testing.io;
     if (!gitAvailable(gpa, io)) return error.SkipZigTest;
 
-    const test_base = "tmp/git_long_private_name";
-    Io.Dir.deleteTree(.cwd(), io, test_base) catch {};
-    try Io.Dir.createDirPath(.cwd(), io, test_base ++ "/home");
-    defer Io.Dir.deleteTree(.cwd(), io, test_base) catch {};
-
-    const base_abs = try Io.Dir.realPathFileAlloc(.cwd(), io, test_base, gpa);
-    defer gpa.free(base_abs);
-    const home = try Io.Dir.path.join(gpa, &.{ base_abs, "home" });
-    defer gpa.free(home);
-    const worktree = try Io.Dir.path.join(gpa, &.{ base_abs, "repo" });
-    defer gpa.free(worktree);
-    var env = try Env.init(gpa, home);
-    defer env.deinit();
-
-    try gitOk(gpa, io, &env, base_abs, &.{ "init", "-q", "-b", "main", "repo" });
-    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "initial", "--allow-empty" });
-
-    var repo = try Repo.openAt(gpa, io, &env.map, worktree);
-    defer repo.deinit();
+    var fx: Fixture = undefined;
+    try fx.init(gpa, io, "tmp/git_long_private_name");
+    defer fx.deinit();
+    const worktree = fx.worktree;
     const keys = crypto.deriveKeys(@splat(11), null);
-    try cmd.setupStore(&repo);
 
     const long_name: [205]u8 = @splat('a');
     const private_path = try gpa.print("private/{s}", .{&long_name});
@@ -414,22 +440,22 @@ test "an unencryptable private name aborts before writing" {
     try writeFile(gpa, io, worktree, Manifest.filename, manifest_text);
     var manifest = try Manifest.parse(gpa, manifest_text);
     defer manifest.deinit(gpa);
-    try sync.updateExcludeFile(&repo, &.{&manifest}, &.{}, &.{});
+    try sync.updateExcludeFile(&fx.repo, &.{&manifest}, &.{}, &.{});
 
-    const staged_before = try git(gpa, io, &env, worktree, &.{ "diff", "--cached", "--name-only" });
+    const staged_before = try git(gpa, io, &fx.env, worktree, &.{ "diff", "--cached", "--name-only" });
     defer gpa.free(staged_before);
     var report: sync.Report = .{};
     defer report.deinit(gpa);
-    try testing.expectError(sync.Error.SyncAborted, sync.encrypt(&repo, keys, .{}, &report));
+    try testing.expectError(sync.Error.SyncAborted, sync.encrypt(&fx.repo, keys, .{}, &report));
     try testing.expectEqual(1, report.count(.bad));
     try testing.expectEqual(0, report.count(.encrypted));
-    const staged_after = try git(gpa, io, &env, worktree, &.{ "diff", "--cached", "--name-only" });
+    const staged_after = try git(gpa, io, &fx.env, worktree, &.{ "diff", "--cached", "--name-only" });
     defer gpa.free(staged_after);
     try testing.expectEqualStrings(staged_before, staged_after);
 
     var status: sync.Report = .{};
     defer status.deinit(gpa);
-    try sync.collectStatus(&repo, keys, &status);
+    try sync.collectStatus(&fx.repo, keys, &status);
     try testing.expectEqual(1, status.count(.bad));
     for (status.rows.items) |row| {
         if (mem.eql(u8, row.path, private_path)) try testing.expectEqual(.bad, row.kind);
@@ -441,36 +467,20 @@ test "decrypt keeps a file that became tracked upstream and tells a publish from
     const io = testing.io;
     if (!gitAvailable(gpa, io)) return error.SkipZigTest;
 
-    const base = "tmp/git_tracked_publish";
-    Io.Dir.deleteTree(.cwd(), io, base) catch {};
-    try Io.Dir.createDirPath(.cwd(), io, base);
-    defer Io.Dir.deleteTree(.cwd(), io, base) catch {};
-
-    const base_abs = try Io.Dir.realPathFileAlloc(.cwd(), io, base, gpa);
-    defer gpa.free(base_abs);
-    const home = try Io.Dir.path.join(gpa, &.{ base_abs, "home" });
-    defer gpa.free(home);
-    const worktree = try Io.Dir.path.join(gpa, &.{ base_abs, "repo" });
-    defer gpa.free(worktree);
-    var env = try Env.init(gpa, home);
-    defer env.deinit();
-
-    try gitOk(gpa, io, &env, base_abs, &.{ "init", "-q", "-b", "main", "repo" });
-    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "initial", "--allow-empty" });
-
-    var repo = try Repo.openAt(gpa, io, &env.map, worktree);
-    defer repo.deinit();
+    var fx: Fixture = undefined;
+    try fx.init(gpa, io, "tmp/git_tracked_publish");
+    defer fx.deinit();
+    const worktree = fx.worktree;
     const keys = crypto.deriveKeys(@splat(13), null);
-    try cmd.setupStore(&repo);
 
     try writeFile(gpa, io, worktree, "secret.md", "now public");
     try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text ++ "/secret.md\n");
     var report: sync.Report = .{};
     defer report.deinit(gpa);
-    try sync.encrypt(&repo, keys, .{}, &report);
-    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "private secret" });
+    try sync.encrypt(&fx.repo, keys, .{}, &report);
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "commit", "-qm", "private secret" });
 
-    const entries = try sync.storeEntries(&repo, keys);
+    const entries = try sync.storeEntries(&fx.repo, keys);
     defer sync.freeEntries(gpa, entries);
     const secret_entry = for (entries) |entry| {
         if (mem.eql(u8, entry.plain, "secret.md")) break entry;
@@ -480,32 +490,31 @@ test "decrypt keeps a file that became tracked upstream and tells a publish from
     defer gpa.free(enc_path);
 
     // Tracking the file upstream while the manifest still lists it is a conflict.
-    try gitOk(gpa, io, &env, worktree, &.{ "rm", "-q", enc_path });
-    try gitOk(gpa, io, &env, worktree, &.{ "add", "-f", "secret.md" });
-    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "track secret" });
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "rm", "-q", enc_path });
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "add", "-f", "secret.md" });
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "commit", "-qm", "track secret" });
 
     var conflict_report: sync.Report = .{};
     defer conflict_report.deinit(gpa);
-    try sync.decrypt(&repo, keys, .{}, &conflict_report);
+    try sync.decrypt(&fx.repo, keys, .{}, &conflict_report);
     try testing.expectEqual(1, conflict_report.count(.conflict));
     const kept = try readFile(gpa, io, worktree, "secret.md");
     defer gpa.free(kept);
     try testing.expectEqualStrings("now public", kept);
 
-    // Dropping it from the manifest as well, like turbocrypt git rm does, is a normal publish.
-    // Editing it before publishing covers an upstream that changed the file too.
-    try gitOk(gpa, io, &env, worktree, &.{ "reset", "--hard", "-q", "HEAD~1" });
-    try sync.decrypt(&repo, keys, .{}, &report);
+    // Taking it out of the manifest too, as turbocrypt git rm does, is a normal publish, even with an edit on top.
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "reset", "--hard", "-q", "HEAD~1" });
+    try sync.decrypt(&fx.repo, keys, .{}, &report);
     try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text);
-    try sync.encrypt(&repo, keys, .{}, &report);
+    try sync.encrypt(&fx.repo, keys, .{}, &report);
     try writeFile(gpa, io, worktree, "secret.md", "edited and public");
-    try gitOk(gpa, io, &env, worktree, &.{ "rm", "-q", enc_path });
-    try gitOk(gpa, io, &env, worktree, &.{ "add", "-f", "secret.md" });
-    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "publish secret" });
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "rm", "-q", enc_path });
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "add", "-f", "secret.md" });
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "commit", "-qm", "publish secret" });
 
     var publish_report: sync.Report = .{};
     defer publish_report.deinit(gpa);
-    try sync.decrypt(&repo, keys, .{}, &publish_report);
+    try sync.decrypt(&fx.repo, keys, .{}, &publish_report);
     try testing.expectEqual(0, publish_report.count(.conflict));
     try testing.expectEqual(1, publish_report.count(.removed));
     const removed_row = for (publish_report.rows.items) |row| {
@@ -516,10 +525,10 @@ test "decrypt keeps a file that became tracked upstream and tells a publish from
     defer gpa.free(published);
     try testing.expectEqualStrings("edited and public", published);
 
-    // The baseline was dropped, so a follow-up decrypt has nothing left to report.
+    // The file is forgotten now, so a second decrypt has nothing to report.
     var follow_up: sync.Report = .{};
     defer follow_up.deinit(gpa);
-    try sync.decrypt(&repo, keys, .{}, &follow_up);
+    try sync.decrypt(&fx.repo, keys, .{}, &follow_up);
     try testing.expectEqual(0, follow_up.count(.removed));
     try testing.expectEqual(0, follow_up.count(.conflict));
 }
@@ -529,41 +538,25 @@ test "a stored file matching .gitignore is not reported as ignored" {
     const io = testing.io;
     if (!gitAvailable(gpa, io)) return error.SkipZigTest;
 
-    const base = "tmp/git_stored_gitignore";
-    Io.Dir.deleteTree(.cwd(), io, base) catch {};
-    try Io.Dir.createDirPath(.cwd(), io, base);
-    defer Io.Dir.deleteTree(.cwd(), io, base) catch {};
-
-    const base_abs = try Io.Dir.realPathFileAlloc(.cwd(), io, base, gpa);
-    defer gpa.free(base_abs);
-    const home = try Io.Dir.path.join(gpa, &.{ base_abs, "home" });
-    defer gpa.free(home);
-    const worktree = try Io.Dir.path.join(gpa, &.{ base_abs, "repo" });
-    defer gpa.free(worktree);
-    var env = try Env.init(gpa, home);
-    defer env.deinit();
-
-    try gitOk(gpa, io, &env, base_abs, &.{ "init", "-q", "-b", "main", "repo" });
-    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "initial", "--allow-empty" });
-
-    var repo = try Repo.openAt(gpa, io, &env.map, worktree);
-    defer repo.deinit();
+    var fx: Fixture = undefined;
+    try fx.init(gpa, io, "tmp/git_stored_gitignore");
+    defer fx.deinit();
+    const worktree = fx.worktree;
     const keys = crypto.deriveKeys(@splat(14), null);
-    try cmd.setupStore(&repo);
 
     try writeFile(gpa, io, worktree, "private/app.lock", "v1");
     try writeFile(gpa, io, worktree, Manifest.filename, Manifest.default_text ++ "/private/\n");
     var initial: sync.Report = .{};
     defer initial.deinit(gpa);
-    try sync.encrypt(&repo, keys, .{}, &initial);
-    try gitOk(gpa, io, &env, worktree, &.{ "commit", "-qm", "store lock" });
+    try sync.encrypt(&fx.repo, keys, .{}, &initial);
+    try gitOk(gpa, io, &fx.env, worktree, &.{ "commit", "-qm", "store lock" });
 
     try writeFile(gpa, io, worktree, ".gitignore", "*.lock\n");
     try writeFile(gpa, io, worktree, "private/app.lock", "v2");
 
     var report: sync.Report = .{};
     defer report.deinit(gpa);
-    try sync.encrypt(&repo, keys, .{}, &report);
+    try sync.encrypt(&fx.repo, keys, .{}, &report);
     try testing.expectEqual(0, report.count(.ignored));
     try testing.expectEqual(1, report.count(.encrypted));
 }

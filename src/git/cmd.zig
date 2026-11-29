@@ -680,10 +680,8 @@ fn cmdRm(
         for (removed_lines.items) |line| gpa.free(line);
         removed_lines.deinit(gpa);
     }
-    var forget: std.ArrayList(sync.Entry) = .empty;
+    var forget: std.array_hash_map.String(sync.Entry) = .empty;
     defer forget.deinit(gpa);
-    var forget_set: std.StringHashMapUnmanaged(void) = .empty;
-    defer forget_set.deinit(gpa);
 
     for (flags.positional) |raw_arg| {
         const arg = try repo.canonicalArg(raw_arg);
@@ -699,64 +697,28 @@ fn cmdRm(
         };
         if (manifest.remove(gpa, line)) {
             try removed_lines.append(gpa, try gpa.dupe(u8, line));
-            try collectUncovered(&forget, &forget_set, gpa, store_entries, entry, &manifest);
+            try collectUncovered(gpa, &forget, store_entries, entry, &manifest);
         } else if (manifest.covering(entry.path)) |cover| {
             std.debug.print("{s} stays private through {s}. Move it out of that directory, or remove the directory line.\n", .{ arg, cover });
         } else {
-            const before = forget.items.len;
-            try collectUncovered(&forget, &forget_set, gpa, store_entries, entry, &manifest);
-            if (forget.items.len == before) {
-                std.debug.print("{s} was not private\n", .{arg});
-            }
+            const before = forget.count();
+            try collectUncovered(gpa, &forget, store_entries, entry, &manifest);
+            if (forget.count() == before) std.debug.print("{s} was not private\n", .{arg});
         }
     }
 
-    try sync.removeEntries(&repo, keys, forget.items);
+    try sync.removeEntries(&repo, keys, forget.values());
     try savePlainManifest(&repo, manifest);
 
     var report: sync.Report = .{};
     defer report.deinit(gpa);
-    const encrypt_err: ?anyerror = if (sync.encrypt(&repo, keys, .{}, &report)) |_|
-        null
-    else |err|
-        err;
+    // The files are already out of the store, so the exclude file is updated even if encryption fails.
+    const encrypted = sync.encrypt(&repo, keys, .{}, &report);
+    const excluded = sync.updateExcludeAfterRm(&repo, &manifest, removed_lines.items, &forget, store_entries);
+    encrypted catch |err| return failSync(&report, err);
+    try excluded;
 
-    var removed_entries: std.ArrayList(Manifest.Entry) = .empty;
-    defer removed_entries.deinit(gpa);
-    for (removed_lines.items) |line| {
-        if (Manifest.parseLine(line)) |entry| try removed_entries.append(gpa, entry);
-    }
-    const drop_lines = try sync.excludeLinesToDrop(
-        &repo,
-        removed_entries.items,
-        forget.items,
-        &forget_set,
-        &manifest,
-    );
-    defer git.freeList(gpa, drop_lines);
-
-    var remove_from_block: std.ArrayList([]const u8) = .empty;
-    defer remove_from_block.deinit(gpa);
-    for (removed_lines.items) |line| try remove_from_block.append(gpa, line);
-    for (drop_lines) |line| try remove_from_block.append(gpa, line);
-
-    // Keep remaining uncovered store entries excluded when a stale directory line is dropped.
-    var extra_exclude: std.ArrayList([]const u8) = .empty;
-    defer extra_exclude.deinit(gpa);
-    for (store_entries) |store_entry| {
-        if (mem.eql(u8, store_entry.plain, Manifest.filename)) continue;
-        if (forget_set.contains(store_entry.plain)) continue;
-        if (manifest.covering(store_entry.plain) != null) continue;
-        try extra_exclude.append(gpa, store_entry.plain);
-    }
-
-    sync.updateExcludeFile(&repo, &.{&manifest}, extra_exclude.items, remove_from_block.items) catch |exclude_err| {
-        if (encrypt_err) |err| return failSync(&report, err);
-        return exclude_err;
-    };
-
-    if (encrypt_err) |err| return failSync(&report, err);
-    for (forget.items) |entry| {
+    for (forget.values()) |entry| {
         const abs = try repo.absolutePath(entry.plain);
         defer gpa.free(abs);
         const status = if (fs.pathExists(io, abs))
@@ -765,7 +727,7 @@ fn cmdRm(
             "already deleted, removed from the store";
         std.debug.print("  public     {s}  ({s})\n", .{ entry.plain, status });
     }
-    if (removed_lines.items.len > 0 or forget.items.len == 0) {
+    if (removed_lines.items.len > 0 or forget.count() == 0) {
         std.debug.print("{d} entr{s} removed from {s}\n", .{
             removed_lines.items.len,
             if (removed_lines.items.len == 1) "y" else "ies",
@@ -773,16 +735,16 @@ fn cmdRm(
         });
     } else {
         std.debug.print("{d} stored file{s} made public\n", .{
-            forget.items.len,
-            if (forget.items.len == 1) "" else "s",
+            forget.count(),
+            if (forget.count() == 1) "" else "s",
         });
     }
 }
 
+/// Adds the stored files under `entry` that no remaining .gitprivate line keeps private.
 fn collectUncovered(
-    out: *std.ArrayList(sync.Entry),
-    seen: *std.StringHashMapUnmanaged(void),
     gpa: Allocator,
+    out: *std.array_hash_map.String(sync.Entry),
     store_entries: []const sync.Entry,
     entry: Manifest.Entry,
     manifest: *const Manifest,
@@ -790,10 +752,7 @@ fn collectUncovered(
     for (store_entries) |store_entry| {
         if (!entry.covers(store_entry.plain)) continue;
         if (manifest.covering(store_entry.plain) != null) continue;
-        const gop = try seen.getOrPut(gpa, store_entry.plain);
-        if (gop.found_existing) continue;
-        errdefer _ = seen.remove(store_entry.plain);
-        try out.append(gpa, store_entry);
+        try out.put(gpa, store_entry.plain, store_entry);
     }
 }
 

@@ -500,7 +500,6 @@ git check-ignore -q hand/drop.txt && fail "hand/drop.txt is still ignored after 
 expect_eq "$(git status --short hand/drop.txt)" "?? hand/drop.txt"
 git check-ignore -q hand/stay.txt || fail "hand/stay.txt was exposed when hand/ was dropped"
 git check-ignore -q hand/keep.txt || fail "hand/keep.txt was exposed"
-turbocrypt git show hand/drop.txt > "$work/show_hand.log" 2>&1 || fail "show hand/drop.txt"
-grep -q '^Entry      : removed$' "$work/show_hand.log" || fail "hand/drop.txt still has a store entry"
+turbocrypt git show hand/drop.txt 2>&1 | grep -q '^Entry      : removed$' || fail "hand/drop.txt still has a store entry"
 
 printf 'All git integration steps passed\n'

@@ -312,10 +312,8 @@ test "empty or relative XDG_DATA_HOME falls back to HOME" {
     if (builtin.os.tag == .windows or builtin.os.tag == .macos) return error.SkipZigTest;
     const gpa = testing.allocator;
 
-    var environ_map: std.process.Environ.Map = .init(gpa);
+    var environ_map = try testEnviron(gpa, "/home/example");
     defer environ_map.deinit();
-    try environ_map.put("HOME", "/home/example");
-
     for ([_][]const u8{ "", "relative/share" }) |bad_xdg| {
         try environ_map.put("XDG_DATA_HOME", bad_xdg);
         const dir = try getAppDataDir(gpa, &environ_map, "turbocrypt");
