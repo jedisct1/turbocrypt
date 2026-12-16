@@ -18,8 +18,8 @@
             .lazy = true,
         },
         .aegis_raf = .{
-            .url = "git+https://github.com/jedisct1/zig-aegis-raf.git#7839022676465964f371d3bb5879872c8498f716",
-            .hash = "aegis_raf-0.3.0-uXR9Iw7NAQAxu-g1R6FV-_Cw-aZmL8rn6di1zD1KXTd0",
+            .url = "git+https://github.com/jedisct1/zig-aegis-raf.git#d07325edf7e8e7f1659dbd496a2715881715beea",
+            .hash = "aegis_raf-0.3.0-uXR9Iw_NAQB6C262TBWIW65SIqRgbh2-RGIZndtsAuYs",
         },
     },
     .paths = .{
